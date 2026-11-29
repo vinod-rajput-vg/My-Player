@@ -15,17 +15,22 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.media3.common.MimeTypes
-import androidx.media3.datasource.DefaultHttpDataSource
 import android.graphics.Color
-import android.graphics.Typeface
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
 
 class PlayerActivity : Activity() {
@@ -39,13 +44,18 @@ class PlayerActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var controlsVisible = false
     private var seeking = false
+    private var activityDestroyed = false
+    private var retryCount = 0
+    private val maxRetryCount = 3
+    private var lastMediaUri: Uri? = null
     private val progressTask = object : Runnable {
         override fun run() {
             if (::player.isInitialized && !seeking) updateTimeline()
-            handler.postDelayed(this, 500)
+            if (!activityDestroyed) handler.postDelayed(this, 500)
         }
     }
     private val hideTask = Runnable { hideControls() }
+    private val retryTask = Runnable { retryPlayback() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,8 +71,9 @@ class PlayerActivity : Activity() {
             finish()
             return
         }
+        lastMediaUri = uri
         createPlayerUi()
-        resolveRedirectAndPlay(uri)
+        initializePlayer(uri)
     }
 
     private fun incomingUri(): Uri? {
@@ -138,13 +149,7 @@ class PlayerActivity : Activity() {
         handler.post(progressTask)
     }
 
-    private fun resolveRedirectAndPlay(uri: Uri) {
-        // Let Media3 follow HTTP 3xx redirects itself. This preserves redirect
-        // headers/cookies and lets the HLS parser read the final playlist.
-        initializePlayer(uri, "")
-    }
-
-    private fun initializePlayer(uri: Uri, contentType: String) {
+    private fun initializePlayer(uri: Uri) {
         val trackBuilder = TrackSelectionParameters.Builder(this)
         when (PlayerSettings.quality(this)) {
             "1080p" -> trackBuilder.setMaxVideoSize(1920, 1080)
@@ -152,47 +157,122 @@ class PlayerActivity : Activity() {
         }
         val language = PlayerSettings.audioLanguage(this)
         if (language != "und") trackBuilder.setPreferredAudioLanguage(language)
+
+        // Keep a useful amount of media queued so brief network slowdowns do not
+        // immediately interrupt playback. The byte limit remains managed by Media3.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                30_000,
+                90_000,
+                2_500,
+                5_000
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("My Player/1.0.0")
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(30_000)
             .setAllowCrossProtocolRedirects(true)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(httpFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+
         player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(this)
-                .setDataSourceFactory(httpFactory))
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
             .build().apply {
-            trackSelectionParameters = trackBuilder.build()
-            val path = uri.lastPathSegment.orEmpty().lowercase(Locale.ROOT)
-            val isHls = path.endsWith(".m3u8") ||
-                path.endsWith(".php") ||
-                contentType.contains("mpegurl", ignoreCase = true) ||
-                contentType.contains("vnd.apple", ignoreCase = true)
-            val mediaItem = MediaItem.Builder()
-                .setUri(uri)
-                .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-                .build()
-            setMediaItem(mediaItem)
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    status.visibility = if (playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
-                    if (playbackState == Player.STATE_READY) { updateTimeline(); scheduleHide() }
-                }
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (isPlaying) status.visibility = View.GONE
-                }
-                override fun onPlayerError(error: PlaybackException) {
-                    status.text = "Unable to play this stream\n" + error.errorCodeName + "\nPress Back to exit"
-                    status.visibility = View.VISIBLE
-                    showControls()
-                }
-            })
-            prepare()
-            playWhenReady = true
-        }
+                trackSelectionParameters = trackBuilder.build()
+                setMediaItem(createMediaItem(uri))
+                addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        status.visibility = if (playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                        if (playbackState == Player.STATE_READY) {
+                            updateTimeline()
+                            scheduleHide()
+                        }
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) {
+                            retryCount = 0
+                            status.visibility = View.GONE
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (isRetryableNetworkError(error) && retryCount < maxRetryCount) {
+                            retryCount++
+                            val delayMs = 2_000L * retryCount
+                            status.text = "Connection interrupted. Reconnecting ($retryCount/$maxRetryCount)..."
+                            status.visibility = View.VISIBLE
+                            handler.removeCallbacks(retryTask)
+                            handler.postDelayed(retryTask, delayMs)
+                        } else {
+                            status.text = "Unable to play this media\\n" + error.errorCodeName + "\\nPress Back to exit"
+                            status.visibility = View.VISIBLE
+                            showControls()
+                        }
+                    }
+                })
+                prepare()
+                playWhenReady = true
+            }
+
         playerView.player = player
         playerView.resizeMode = when (PlayerSettings.aspectRatio(this)) {
             "Fit" -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             "Zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             else -> AspectRatioFrameLayout.RESIZE_MODE_FILL
         }
+    }
+
+    private fun createMediaItem(uri: Uri): MediaItem {
+        val path = uri.lastPathSegment.orEmpty().lowercase(Locale.ROOT)
+        val suppliedType = (intent.type ?: if (uri.scheme == "content") contentResolver.getType(uri) else null)
+            ?.substringBefore(';')
+            ?.lowercase(Locale.ROOT)
+        val mimeType = when {
+            path.endsWith(".m3u8") || suppliedType == MimeTypes.APPLICATION_M3U8 ->
+                MimeTypes.APPLICATION_M3U8
+            path.endsWith(".mpd") || suppliedType == MimeTypes.APPLICATION_MPD ->
+                MimeTypes.APPLICATION_MPD
+            path.endsWith(".ism") || path.endsWith(".isml") ||
+                suppliedType == "application/vnd.ms-sstr+xml" ->
+                "application/vnd.ms-sstr+xml"
+            path.endsWith(".mp4") || suppliedType == MimeTypes.VIDEO_MP4 ->
+                MimeTypes.VIDEO_MP4
+            else -> null
+        }
+        return MediaItem.Builder()
+            .setUri(uri)
+            .apply { if (mimeType != null) setMimeType(mimeType) }
+            .build()
+    }
+
+    private fun isRetryableNetworkError(error: PlaybackException): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (cause is UnknownHostException || cause is SocketTimeoutException || cause is IOException) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
+    private fun retryPlayback() {
+        if (activityDestroyed || !::player.isInitialized) return
+        val uri = lastMediaUri ?: return
+        val resumePosition = player.currentPosition.coerceAtLeast(0L)
+        val shouldResume = player.playWhenReady
+        status.text = "Reconnecting..."
+        status.visibility = View.VISIBLE
+        player.setMediaItem(createMediaItem(uri), resumePosition)
+        player.prepare()
+        player.playWhenReady = shouldResume
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -273,8 +353,10 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
         handler.removeCallbacks(progressTask)
         handler.removeCallbacks(hideTask)
+        handler.removeCallbacks(retryTask)
         if (::player.isInitialized) player.release()
         super.onDestroy()
     }
